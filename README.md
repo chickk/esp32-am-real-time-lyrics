@@ -1,21 +1,21 @@
 # ESP32 Apple Music Real-Time Lyrics
 
-使用 ESP32-S3 與 ILI9488 TFT 顯示器，透過 USB 從 macOS Apple Music 即時取得歌曲資訊、專輯封面、播放進度與同步歌詞。
+An ESP32-S3 and ILI9488 TFT display that shows real-time Apple Music metadata, album artwork, playback progress, and synchronized lyrics received from a macOS computer over USB.
 
-> 專案目前以 USB Serial/JTAG 傳輸資料，不需要讓 ESP32 連接 Wi-Fi。歌詞由 Mac 端透過 [LRCLIB](https://lrclib.net) 查詢。
+> The current version uses USB Serial/JTAG, so the ESP32 does not need a Wi-Fi connection. The Mac helper retrieves synchronized lyrics from [LRCLIB](https://lrclib.net).
 
-## 功能
+## Features
 
-- 顯示歌曲名稱、歌手與專輯名稱
-- 顯示並自動更新專輯封面
-- 顯示目前播放時間、歌曲長度與進度條
-- 顯示上一句、目前句與下一句同步歌詞
-- 長歌詞自動換行
-- 切歌時自動更新歌曲資料、封面與歌詞
-- 顯示播放或暫停狀態
-- ESP32 與 Mac 透過 USB 傳送 JSON 與 RGB565 圖片資料
+- Displays the track title, artist, and album
+- Retrieves and updates album artwork automatically
+- Shows the current position, track duration, and playback progress
+- Displays the previous, current, and next synchronized lyric lines
+- Wraps long lyric lines automatically
+- Updates metadata, artwork, and lyrics when the track changes
+- Displays the current play or pause state
+- Transfers UTF-8 JSON and RGB565 image data over USB
 
-## 系統架構
+## Architecture
 
 ```text
 Apple Music
@@ -28,18 +28,18 @@ Mac Python helper ── LRCLIB
 ESP32-S3 ── LVGL ── ILI9488 TFT
 ```
 
-Mac helper 每秒讀取一次 Apple Music 狀態。歌曲改變時，它會取得專輯封面、查詢 LRCLIB，然後把資料傳給 ESP32。ESP32 的 USB task 負責接收資料，再透過 FreeRTOS queue 交給 LVGL 更新畫面。
+The Mac helper reads the Apple Music playback state once per second. When the track changes, it retrieves the album artwork, looks up synchronized lyrics on LRCLIB, and sends the data to the ESP32. An ESP32 USB task receives the data and passes updates to LVGL through FreeRTOS queues.
 
-## 硬體
+## Hardware
 
 - ESP32-S3
-- 480 × 320 ILI9488 SPI TFT
-- 可傳輸資料的 USB 線
-- 執行 Apple Music 的 Mac
+- 480 × 320 ILI9488 SPI TFT display
+- USB cable with data support
+- Mac running Apple Music
 
-目前 TFT 接腳設定在 `main/Display.cpp`：
+The TFT pin configuration is defined in `main/Display.cpp`:
 
-| TFT | ESP32-S3 GPIO |
+| TFT pin | ESP32-S3 GPIO |
 | --- | ---: |
 | CS | 10 |
 | DC | 9 |
@@ -48,20 +48,20 @@ Mac helper 每秒讀取一次 Apple Music 狀態。歌曲改變時，它會取�
 | MISO | 13 |
 | SCLK | 12 |
 
-如果你的接線不同，請修改 `main/Display.cpp` 中的 GPIO 常數。
+If your wiring is different, update the GPIO constants in `main/Display.cpp`.
 
-## 軟體需求
+## Requirements
 
-- macOS 與 Apple Music
-- ESP-IDF 6.1.1（目前測試版本）
+- macOS with Apple Music
+- ESP-IDF 6.1.1 (currently tested version)
 - Python 3
 - ESP-IDF Component Manager
 
-ESP-IDF 會依據 `main/idf_component.yml` 安裝 LVGL 與 cJSON。
+ESP-IDF installs LVGL and cJSON from the dependencies declared in `main/idf_component.yml`.
 
-## 建置與燒錄 ESP32
+## Build and Flash the ESP32
 
-先進入已設定完成的 ESP-IDF shell：
+Open an ESP-IDF shell and enter the project directory:
 
 ```bash
 cd ~/Desktop/esp32-am-real-time-lyrics
@@ -69,29 +69,29 @@ idf.py set-target esp32s3
 idf.py build
 ```
 
-查看 ESP32 的序列埠：
+Find the ESP32 serial device:
 
 ```bash
 ls /dev/cu.usbmodem*
 ```
 
-以 115200 baud 燒錄；這個速度在目前硬體上較穩定：
+Flash at 115200 baud, which has been the most reliable speed for the current hardware:
 
 ```bash
 idf.py -p /dev/cu.usbmodem1301 -b 115200 flash
 ```
 
-若要查看啟動訊息：
+To inspect the startup log:
 
 ```bash
 idf.py -p /dev/cu.usbmodem1301 monitor
 ```
 
-執行 Mac helper 前必須先關閉 monitor，否則兩個程式會搶用同一個序列埠。
+Stop the ESP-IDF monitor before starting the Mac helper. Only one program can open the serial device at a time.
 
-## 設定 Mac helper
+## Set Up the Mac Helper
 
-建立獨立的 Python virtual environment：
+Create a dedicated Python virtual environment and install the dependencies:
 
 ```bash
 python3 -m venv apple-music-helper/.venv
@@ -99,36 +99,36 @@ source apple-music-helper/.venv/bin/activate
 pip install -r apple-music-helper/requirements.txt
 ```
 
-第一次執行時，macOS 可能會詢問 Terminal 是否可以控制 Music。請到「系統設定 → 隱私權與安全性 → 自動化」允許 Terminal 或你使用的終端機控制 Music。
+On its first run, macOS may ask whether your terminal can control Music. Grant access under **System Settings → Privacy & Security → Automation**.
 
-執行 helper：
+Run the helper with the serial device detected earlier:
 
 ```bash
 python apple-music-helper/main.py --port /dev/cu.usbmodem1301
 ```
 
-請依自己的電腦修改 `--port`。按 `Ctrl+C` 可以停止 helper。
+Replace the value passed to `--port` if your ESP32 uses a different device name. Press `Ctrl+C` to stop the helper.
 
-## 測試 USB 傳輸
+## Test the USB Connection
 
-先確認 `main.py` 與 ESP-IDF monitor 都已停止，再執行：
+Make sure that `main.py` and the ESP-IDF monitor are stopped, then run:
 
 ```bash
 source apple-music-helper/.venv/bin/activate
 python apple-music-helper/test_serial.py
 ```
 
-成功時會看到：
+A successful test prints:
 
 ```text
 PASS: ESP32 received the complete message
 ```
 
-`test_serial.py` 目前使用固定的 `/dev/cu.usbmodem1301`。如果裝置名稱不同，請修改檔案中的 `PORT`。
+`test_serial.py` currently uses `/dev/cu.usbmodem1301` as a fixed device path. Update its `PORT` constant if your device name is different.
 
-## USB 資料格式
+## USB Protocol
 
-一般歌曲資訊使用一行一筆的 UTF-8 JSON：
+Playback information is sent as one UTF-8 JSON object per line:
 
 ```json
 {
@@ -145,23 +145,23 @@ PASS: ESP32 received the complete message
 }
 ```
 
-專輯封面使用以下流程：
+Album artwork uses the following handshake:
 
-1. Mac 傳送包含尺寸與資料長度的 `artwork` JSON header。
-2. ESP32 回傳 `READY`。
-3. Mac 傳送 112 × 112、little-endian RGB565 binary data。
-4. ESP32 回傳 `ACK`。
+1. The Mac sends an `artwork` JSON header containing the dimensions and data length.
+2. The ESP32 replies with `READY`.
+3. The Mac sends a 112 × 112 little-endian RGB565 binary image.
+4. The ESP32 replies with `ACK`.
 
-## 專案結構
+## Project Structure
 
 ```text
 .
 ├── apple-music-helper/
-│   ├── main.py             # Apple Music、LRCLIB 與 USB 傳輸
+│   ├── main.py             # Apple Music, LRCLIB, and USB transport
 │   ├── requirements.txt
-│   └── test_serial.py      # USB JSON 傳輸測試
+│   └── test_serial.py      # USB JSON transport test
 ├── main/
-│   ├── main.cpp            # LVGL UI、USB protocol、FreeRTOS tasks
+│   ├── main.cpp            # LVGL UI, USB protocol, and FreeRTOS tasks
 │   ├── Display.cpp         # ILI9488 SPI driver
 │   ├── Display.hpp
 │   └── idf_component.yml
@@ -169,18 +169,17 @@ PASS: ESP32 received the complete message
 └── sdkconfig.defaults
 ```
 
-## 已知限制
+## Known Limitations
 
-- 目前字型主要支援拉丁字母；韓文等字元可能無法正確顯示。
-- 是否能取得同步歌詞取決於 LRCLIB 是否有對應歌曲。
-- Mac helper 僅支援 macOS Apple Music。
-- 畫面上的上一首、播放／暫停與下一首目前是顯示元件，尚未接上觸控或實體按鍵控制。
-- 同一時間只能有一個程式開啟 ESP32 序列埠。
+- The current font mainly supports Latin characters. Korean and some other scripts may not render correctly.
+- Synchronized lyrics are available only when LRCLIB has a matching track.
+- The Mac helper supports the macOS Music app only.
+- The previous, play/pause, and next controls are currently visual elements. Touch or physical button input has not been implemented yet.
+- Only one program can use the ESP32 serial device at a time.
 
-## 下一步
+## Roadmap
 
-- 讓 ESP32 透過 USB 控制 Apple Music 的上一首、播放／暫停與下一首
-- 加入觸控或實體按鍵輸入
-- 加入 CJK／韓文字型
-- 將序列埠設定從測試程式的固定值改為命令列參數
-
+- Send previous, play/pause, and next commands from the ESP32 to Apple Music over USB
+- Add touch or physical button input
+- Add CJK and Korean font support
+- Accept a command-line serial port in the USB test utility
