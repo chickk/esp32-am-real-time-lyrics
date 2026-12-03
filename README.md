@@ -2,6 +2,8 @@
 
 An ESP32-S3 and ILI9488 TFT display that shows real-time Apple Music metadata, album artwork, playback progress, and synchronized lyrics received from a macOS computer over USB.
 
+![ESP32 Apple Music lyrics display](docs/IMG_1120.jpg)
+
 > The current version uses USB Serial/JTAG, so the ESP32 does not need a Wi-Fi connection. The Mac helper retrieves synchronized lyrics from [LRCLIB](https://lrclib.net).
 
 ## Features
