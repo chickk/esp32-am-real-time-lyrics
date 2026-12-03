@@ -1,11 +1,8 @@
-# Apple Music → Python
-
-# Mac
-# └── apple-music-helper/main.py
-# 把 script 從 AM 拿到的東西用 python 處理完拿到 JSON 才會送給 ESP 32 (MAC 端執行)
-
-# ESP32
-# └── main/main.cpp (ESP 32 端執行)
+# Apple Music data flow
+#
+# Mac: apple-music-helper/main.py reads Music through AppleScript, processes
+# the result, and sends JSON and artwork data to the ESP32 over USB.
+# ESP32: main/main.cpp receives the data and updates the display.
 
 import argparse
 import bisect

@@ -2,7 +2,7 @@
 
 #include <cstdint>
 
- // 告訴其他程式 Display 可以做什麼
+// Public interface for the ILI9488 display driver.
 
 class Display {
 public:

@@ -277,7 +277,7 @@ static void wifi_event_handler(
     void* event_data
 )
 {
-    // Wi-Fi driver 啟動完成
+    // The Wi-Fi driver has started.
     if (event_base == WIFI_EVENT &&
         event_id == WIFI_EVENT_STA_START) {
 
@@ -286,7 +286,7 @@ static void wifi_event_handler(
         esp_wifi_connect();
     }
 
-    // Wi-Fi 斷線
+    // The Wi-Fi connection was lost.
     else if (event_base == WIFI_EVENT &&
              event_id == WIFI_EVENT_STA_DISCONNECTED) {
 
@@ -302,7 +302,7 @@ static void wifi_event_handler(
         esp_wifi_connect();
     }
 
-    // 已經從 router 拿到 IP
+    // The router assigned an IP address.
     else if (event_base == IP_EVENT &&
              event_id == IP_EVENT_STA_GOT_IP) {
 
@@ -325,25 +325,25 @@ static void wifi_event_handler(
 
 static void wifi_init()
 {
-    // ESP32 Wi-Fi 會用到 NVS
+    // The ESP32 Wi-Fi driver uses NVS.
     ESP_ERROR_CHECK(
         nvs_flash_init()
     );
 
-    // 初始化 TCP/IP network stack
+    // Initialize the TCP/IP network stack.
     ESP_ERROR_CHECK(
         esp_netif_init()
     );
 
-    // 建立 ESP-IDF event loop
+    // Create the ESP-IDF event loop.
     ESP_ERROR_CHECK(
         esp_event_loop_create_default()
     );
 
-    // 建立 Wi-Fi Station network interface
+    // Create the Wi-Fi station network interface.
     esp_netif_create_default_wifi_sta();
 
-    // Wi-Fi driver 預設設定
+    // Use the default Wi-Fi driver configuration.
     wifi_init_config_t cfg =
         WIFI_INIT_CONFIG_DEFAULT();
 
@@ -354,7 +354,7 @@ static void wifi_init()
     wifi_event_group =
         xEventGroupCreate();
 
-    // 監聽 Wi-Fi events
+    // Register the Wi-Fi event handler.
     ESP_ERROR_CHECK(
         esp_event_handler_register(
             WIFI_EVENT,
@@ -364,7 +364,7 @@ static void wifi_init()
         )
     );
 
-    // 監聽取得 IP 的 event
+    // Register the IP address event handler.
     ESP_ERROR_CHECK(
         esp_event_handler_register(
             IP_EVENT,
@@ -374,7 +374,7 @@ static void wifi_init()
         )
     );
 
-    // 設定 SSID / Password
+    // Configure the SSID and password.
     wifi_config_t wifi_config = {};
 
     std::strncpy(
@@ -389,7 +389,7 @@ static void wifi_init()
         sizeof(wifi_config.sta.password)
     );
 
-    // ESP32 當 client
+    // Run the ESP32 as a station.
     ESP_ERROR_CHECK(
         esp_wifi_set_mode(WIFI_MODE_STA)
     );
@@ -401,14 +401,14 @@ static void wifi_init()
         )
     );
 
-    // 啟動 Wi-Fi
+    // Start the Wi-Fi driver.
     ESP_ERROR_CHECK(
         esp_wifi_start()
     );
 
     ESP_LOGI(TAG, "Waiting for Wi-Fi...");
 
-    // 在這裡等，直到拿到 IP
+    // Wait until the station receives an IP address.
     xEventGroupWaitBits(
         wifi_event_group,
         WIFI_CONNECTED_BIT,

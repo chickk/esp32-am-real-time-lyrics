@@ -458,7 +458,7 @@ void Display::initILI9488()
     );
 }
 
-// 框選區域
+// Select the display drawing region.
 void Display::setWindow(
     uint16_t x0,
     uint16_t y0,
@@ -605,15 +605,15 @@ void Display::drawPixel(
     uint8_t g,
     uint8_t b)
 {
-    // 超出螢幕範圍就不畫
+    // Skip pixels outside the display bounds.
     if (x < 0 || x >= LCD_WIDTH || y < 0 || y >= LCD_HEIGHT) {
         return;
     }
 
-    // 告訴螢幕：接下來只畫這一個 pixel
+    // Restrict the next write to this pixel.
     setWindow(x, y, x, y);
 
-    // ILI9488 SPI 使用 RGB666
+    // The ILI9488 uses RGB666 in SPI mode.
     uint8_t pixel[3] = {
         r,
         g,
@@ -626,9 +626,9 @@ void Display::drawPixel(
     );
 }
 
-// 框選之後，把裡面全部填色
-// (x,y):要填入色塊的矩行起始點
-// width, height: 矩形寬、高
+// Select a region and fill it with a solid color.
+// (x, y) is the top-left corner of the rectangle.
+// width and height specify the rectangle dimensions.
 void Display::fillRect(
         int x,
         int y,
@@ -643,14 +643,14 @@ void Display::fillRect(
         return;
     }
 
-    // 起點超出螢幕就返回
+    // Return when the rectangle starts outside the display.
     if (x >= LCD_WIDTH || y >= LCD_HEIGHT) {
         return;
     }
 
     if (x < 0) {
-        width += x; // 起點x 為負 => width 需扣除 x 的部分
-        x = 0; // 後面還需要 setWindow => x 要歸零
+        width += x; // Remove the portion that lies left of the display.
+        x = 0; // Clamp x before passing it to setWindow().
     }
 
     if (y < 0) {
@@ -658,12 +658,12 @@ void Display::fillRect(
         y = 0;
     }
 
-    // 右邊超出螢幕，裁掉
+    // Clip the rectangle at the right edge.
     if (x + width > LCD_WIDTH) {
         width = LCD_WIDTH - x;
     }
 
-    // 下方超出螢幕，裁掉
+    // Clip the rectangle at the bottom edge.
     if (y + height > LCD_HEIGHT) {
         height = LCD_HEIGHT - y;
     }
@@ -679,7 +679,7 @@ void Display::fillRect(
         y + height - 1
     );
 
-    // 螢幕一排最多有 480 個 pixel，每個 pixel 用 3 bytes (r, g, b)
+    // One display row contains up to 480 pixels at 3 bytes per pixel.
     static uint8_t line[480 * 3];
 
     for (int i = 0; i < width; ++i) {
