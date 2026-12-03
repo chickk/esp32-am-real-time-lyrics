@@ -50,7 +50,15 @@ struct NowPlayingUpdate {
     bool playing;
 };
 
-struct ArtworkUpdate {
+enum class BinaryImageType : uint8_t {
+    none,
+    artwork,
+    metadata,
+    lyrics,
+};
+
+struct BinaryImageUpdate {
+    BinaryImageType type;
     uint8_t* pixels;
     uint16_t width;
     uint16_t height;
@@ -70,13 +78,21 @@ struct NowPlayingWidgets {
     lv_obj_t* duration;
     lv_obj_t* play_state;
     lv_obj_t* artwork_image;
+    lv_obj_t* metadata_image;
+    lv_obj_t* lyrics_image;
 };
 
 NowPlayingWidgets widgets = {};
 QueueHandle_t now_playing_queue = nullptr;
 QueueHandle_t artwork_queue = nullptr;
+QueueHandle_t metadata_image_queue = nullptr;
+QueueHandle_t lyrics_image_queue = nullptr;
 lv_image_dsc_t artwork_image_descriptor = {};
+lv_image_dsc_t metadata_image_descriptor = {};
+lv_image_dsc_t lyrics_image_descriptor = {};
 uint8_t* current_artwork_pixels = nullptr;
+uint8_t* current_metadata_image_pixels = nullptr;
+uint8_t* current_lyrics_image_pixels = nullptr;
 
 void lvgl_flush(
     lv_display_t* display,
@@ -145,6 +161,16 @@ void create_static_now_playing_screen()
     lv_obj_set_height(widgets.title, 22);
     lv_label_set_long_mode(widgets.title, LV_LABEL_LONG_MODE_DOTS);
 
+    widgets.metadata_image = lv_image_create(screen);
+    lv_obj_set_pos(widgets.metadata_image, 112, 10);
+    lv_obj_set_style_image_recolor(
+        widgets.metadata_image,
+        lv_color_hex(0xFFFFFF),
+        0
+    );
+    lv_obj_set_style_image_recolor_opa(widgets.metadata_image, LV_OPA_COVER, 0);
+    lv_obj_set_hidden(widgets.metadata_image, true);
+
     lv_obj_t* divider = lv_obj_create(screen);
     lv_obj_set_pos(divider, 12, 104);
     lv_obj_set_size(divider, 448, 1);
@@ -171,6 +197,10 @@ void create_static_now_playing_screen()
     lv_label_set_long_mode(widgets.previous_lyric, LV_LABEL_LONG_MODE_WRAP);
     lv_label_set_long_mode(widgets.current_lyric, LV_LABEL_LONG_MODE_WRAP);
     lv_label_set_long_mode(widgets.next_lyric, LV_LABEL_LONG_MODE_WRAP);
+
+    widgets.lyrics_image = lv_image_create(screen);
+    lv_obj_set_pos(widgets.lyrics_image, 24, 113);
+    lv_obj_set_hidden(widgets.lyrics_image, true);
 
     widgets.progress = lv_bar_create(screen);
     lv_obj_set_pos(widgets.progress, 36, 239);
@@ -225,27 +255,73 @@ void update_now_playing_screen(const NowPlayingUpdate& update)
     lv_label_set_text(widgets.duration, duration);
 }
 
-void update_artwork(const ArtworkUpdate& update)
+void update_image(
+    const BinaryImageUpdate& update,
+    lv_image_dsc_t& descriptor,
+    uint8_t*& current_pixels,
+    lv_obj_t* image_widget
+)
 {
-    uint8_t* previous_pixels = current_artwork_pixels;
-    current_artwork_pixels = update.pixels;
+    uint8_t* previous_pixels = current_pixels;
+    current_pixels = update.pixels;
 
-    artwork_image_descriptor = {};
-    artwork_image_descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
-    artwork_image_descriptor.header.cf = LV_COLOR_FORMAT_RGB565;
-    artwork_image_descriptor.header.w = update.width;
-    artwork_image_descriptor.header.h = update.height;
-    artwork_image_descriptor.header.stride = update.width * 2;
-    artwork_image_descriptor.data_size = update.length;
-    artwork_image_descriptor.data = current_artwork_pixels;
+    descriptor = {};
+    descriptor.header.magic = LV_IMAGE_HEADER_MAGIC;
+    const bool is_a8 = update.type == BinaryImageType::metadata;
+    descriptor.header.cf = is_a8
+        ? LV_COLOR_FORMAT_A8
+        : LV_COLOR_FORMAT_RGB565;
+    descriptor.header.w = update.width;
+    descriptor.header.h = update.height;
+    descriptor.header.stride = is_a8 ? update.width : update.width * 2;
+    descriptor.data_size = update.length;
+    descriptor.data = current_pixels;
 
-    lv_image_set_src(widgets.artwork_image, &artwork_image_descriptor);
-    lv_obj_set_hidden(widgets.artwork_image, false);
-    lv_obj_invalidate(widgets.artwork_image);
+    lv_image_set_src(image_widget, &descriptor);
+    lv_obj_set_hidden(image_widget, false);
+    lv_obj_invalidate(image_widget);
 
     if (previous_pixels != nullptr) {
         heap_caps_free(previous_pixels);
     }
+}
+
+void update_artwork(const BinaryImageUpdate& update)
+{
+    update_image(
+        update,
+        artwork_image_descriptor,
+        current_artwork_pixels,
+        widgets.artwork_image
+    );
+}
+
+void update_metadata_image(const BinaryImageUpdate& update)
+{
+    update_image(
+        update,
+        metadata_image_descriptor,
+        current_metadata_image_pixels,
+        widgets.metadata_image
+    );
+
+    lv_obj_set_hidden(widgets.title, true);
+    lv_obj_set_hidden(widgets.artist, true);
+    lv_obj_set_hidden(widgets.album, true);
+}
+
+void update_lyrics_image(const BinaryImageUpdate& update)
+{
+    update_image(
+        update,
+        lyrics_image_descriptor,
+        current_lyrics_image_pixels,
+        widgets.lyrics_image
+    );
+
+    lv_obj_set_hidden(widgets.previous_lyric, true);
+    lv_obj_set_hidden(widgets.current_lyric, true);
+    lv_obj_set_hidden(widgets.next_lyric, true);
 }
 
 void init_lvgl(Display& display)
@@ -510,9 +586,9 @@ static void copy_json_string(
     std::snprintf(destination, destination_size, "%s", text);
 }
 
-static bool parse_artwork_header(
+static bool parse_binary_image_header(
     const std::string& message,
-    ArtworkUpdate& artwork
+    BinaryImageUpdate& image
 )
 {
     cJSON* root = cJSON_Parse(message.c_str());
@@ -525,25 +601,45 @@ static bool parse_artwork_header(
     const cJSON* height = cJSON_GetObjectItemCaseSensitive(root, "height");
     const cJSON* length = cJSON_GetObjectItemCaseSensitive(root, "length");
 
-    const bool is_artwork = cJSON_IsString(type)
-        && std::strcmp(type->valuestring, "artwork") == 0;
     const bool valid_numbers = cJSON_IsNumber(width)
         && cJSON_IsNumber(height)
         && cJSON_IsNumber(length);
 
-    if (!is_artwork || !valid_numbers) {
+    if (!cJSON_IsString(type) || !valid_numbers) {
         cJSON_Delete(root);
         return false;
     }
 
-    artwork.width = static_cast<uint16_t>(width->valueint);
-    artwork.height = static_cast<uint16_t>(height->valueint);
-    artwork.length = static_cast<size_t>(length->valuedouble);
-    artwork.pixels = nullptr;
+    if (std::strcmp(type->valuestring, "artwork") == 0) {
+        image.type = BinaryImageType::artwork;
+    } else if (std::strcmp(type->valuestring, "metadata_image") == 0) {
+        image.type = BinaryImageType::metadata;
+    } else if (std::strcmp(type->valuestring, "lyrics_image") == 0) {
+        image.type = BinaryImageType::lyrics;
+    } else {
+        cJSON_Delete(root);
+        return false;
+    }
 
-    const bool valid_size = artwork.width == 112
-        && artwork.height == 112
-        && artwork.length == static_cast<size_t>(artwork.width) * artwork.height * 2;
+    image.width = static_cast<uint16_t>(width->valueint);
+    image.height = static_cast<uint16_t>(height->valueint);
+    image.length = static_cast<size_t>(length->valuedouble);
+    image.pixels = nullptr;
+
+    const bool valid_artwork = image.type == BinaryImageType::artwork
+        && image.width == 112
+        && image.height == 112;
+    const bool valid_metadata = image.type == BinaryImageType::metadata
+        && image.width == 350
+        && image.height == 66;
+    const bool valid_lyrics = image.type == BinaryImageType::lyrics
+        && image.width == 432
+        && image.height == 112;
+    const size_t expected_length = valid_metadata
+        ? static_cast<size_t>(image.width) * image.height
+        : static_cast<size_t>(image.width) * image.height * 2;
+    const bool valid_size = (valid_artwork || valid_metadata || valid_lyrics)
+        && image.length == expected_length;
 
     cJSON_Delete(root);
     return valid_size;
@@ -628,11 +724,12 @@ static void usb_receive_task(void* arg)
 {
     uint8_t buffer[128];
     std::string message;
-    uint8_t* artwork_buffer = nullptr;
-    size_t artwork_expected = 0;
-    size_t artwork_received = 0;
-    uint16_t artwork_width = 0;
-    uint16_t artwork_height = 0;
+    uint8_t* image_buffer = nullptr;
+    BinaryImageType image_type = BinaryImageType::none;
+    size_t image_expected = 0;
+    size_t image_received = 0;
+    uint16_t image_width = 0;
+    uint16_t image_height = 0;
 
     while (true) {
         int len = usb_serial_jtag_read_bytes(
@@ -642,26 +739,34 @@ static void usb_receive_task(void* arg)
         );
 
         for (int i = 0; i < len; ++i) {
-            if (artwork_buffer != nullptr) {
-                artwork_buffer[artwork_received++] = buffer[i];
+            if (image_buffer != nullptr) {
+                image_buffer[image_received++] = buffer[i];
 
-                if (artwork_received == artwork_expected) {
-                    ArtworkUpdate artwork = {
-                        .pixels = artwork_buffer,
-                        .width = artwork_width,
-                        .height = artwork_height,
-                        .length = artwork_expected,
+                if (image_received == image_expected) {
+                    BinaryImageUpdate image = {
+                        .type = image_type,
+                        .pixels = image_buffer,
+                        .width = image_width,
+                        .height = image_height,
+                        .length = image_expected,
                     };
 
-                    ArtworkUpdate stale_artwork;
-                    if (xQueueReceive(artwork_queue, &stale_artwork, 0) == pdTRUE) {
-                        heap_caps_free(stale_artwork.pixels);
+                    QueueHandle_t target_queue = lyrics_image_queue;
+                    if (image.type == BinaryImageType::artwork) {
+                        target_queue = artwork_queue;
+                    } else if (image.type == BinaryImageType::metadata) {
+                        target_queue = metadata_image_queue;
                     }
-                    xQueueOverwrite(artwork_queue, &artwork);
+                    BinaryImageUpdate stale_image;
+                    if (xQueueReceive(target_queue, &stale_image, 0) == pdTRUE) {
+                        heap_caps_free(stale_image.pixels);
+                    }
+                    xQueueOverwrite(target_queue, &image);
 
-                    artwork_buffer = nullptr;
-                    artwork_expected = 0;
-                    artwork_received = 0;
+                    image_buffer = nullptr;
+                    image_type = BinaryImageType::none;
+                    image_expected = 0;
+                    image_received = 0;
 
                     const char ack[] = "ACK\n";
                     usb_serial_jtag_write_bytes(
@@ -681,18 +786,19 @@ static void usb_receive_task(void* arg)
                     continue;
                 }
 
-                ArtworkUpdate artwork = {};
-                if (parse_artwork_header(message, artwork)) {
-                    artwork_buffer = static_cast<uint8_t*>(heap_caps_malloc(
-                        artwork.length,
-                        MALLOC_CAP_8BIT
+                BinaryImageUpdate image = {};
+                if (parse_binary_image_header(message, image)) {
+                    image_buffer = static_cast<uint8_t*>(heap_caps_malloc(
+                        image.length,
+                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT
                     ));
 
-                    if (artwork_buffer != nullptr) {
-                        artwork_expected = artwork.length;
-                        artwork_received = 0;
-                        artwork_width = artwork.width;
-                        artwork_height = artwork.height;
+                    if (image_buffer != nullptr) {
+                        image_type = image.type;
+                        image_expected = image.length;
+                        image_received = 0;
+                        image_width = image.width;
+                        image_height = image.height;
 
                         const char ready[] = "READY\n";
                         usb_serial_jtag_write_bytes(
@@ -701,6 +807,11 @@ static void usb_receive_task(void* arg)
                             pdMS_TO_TICKS(100)
                         );
                     } else {
+                        ESP_LOGE(
+                            "USB_DATA",
+                            "Could not allocate %u bytes for image",
+                            static_cast<unsigned>(image.length)
+                        );
                         const char nack[] = "NACK\n";
                         usb_serial_jtag_write_bytes(
                             nack,
@@ -756,6 +867,12 @@ static void usb_receive_task(void* arg)
 
 extern "C" void app_main()
 {
+    ESP_LOGI(
+        "MEMORY",
+        "Available PSRAM: %u bytes",
+        static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM))
+    );
+
     Display display;
 
     display.init();
@@ -764,8 +881,12 @@ extern "C" void app_main()
     usb_data_init();
     now_playing_queue = xQueueCreate(1, sizeof(NowPlayingUpdate));
     ESP_ERROR_CHECK(now_playing_queue != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
-    artwork_queue = xQueueCreate(1, sizeof(ArtworkUpdate));
+    artwork_queue = xQueueCreate(1, sizeof(BinaryImageUpdate));
     ESP_ERROR_CHECK(artwork_queue != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
+    metadata_image_queue = xQueueCreate(1, sizeof(BinaryImageUpdate));
+    ESP_ERROR_CHECK(metadata_image_queue != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
+    lyrics_image_queue = xQueueCreate(1, sizeof(BinaryImageUpdate));
+    ESP_ERROR_CHECK(lyrics_image_queue != nullptr ? ESP_OK : ESP_ERR_NO_MEM);
 
     xTaskCreate(
         usb_receive_task,
@@ -782,9 +903,19 @@ extern "C" void app_main()
             update_now_playing_screen(update);
         }
 
-        ArtworkUpdate artwork;
+        BinaryImageUpdate artwork;
         if (xQueueReceive(artwork_queue, &artwork, 0) == pdTRUE) {
             update_artwork(artwork);
+        }
+
+        BinaryImageUpdate metadata_image;
+        if (xQueueReceive(metadata_image_queue, &metadata_image, 0) == pdTRUE) {
+            update_metadata_image(metadata_image);
+        }
+
+        BinaryImageUpdate lyrics_image;
+        if (xQueueReceive(lyrics_image_queue, &lyrics_image, 0) == pdTRUE) {
+            update_lyrics_image(lyrics_image);
         }
 
         lv_tick_inc(10);

@@ -16,7 +16,7 @@ import urllib.request
 
 import serial
 from fastapi import FastAPI
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 app = FastAPI()
 
@@ -24,6 +24,14 @@ LRCLIB_BASE_URL = "https://lrclib.net"
 LRCLIB_CLIENT = "esp32-am-real-time-lyrics/0.1"
 LRC_TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
 ARTWORK_SIZE = 112
+LYRICS_IMAGE_WIDTH = 432
+LYRICS_IMAGE_HEIGHT = 112
+METADATA_IMAGE_WIDTH = 350
+METADATA_IMAGE_HEIGHT = 66
+LYRICS_FONT_PATH = "/System/Library/Fonts/Supplemental/Arial Unicode.ttf"
+LYRICS_BACKGROUND = (0x10, 0x12, 0x14)
+LYRICS_DIM_COLOR = (0x77, 0x7C, 0x82)
+LYRICS_CURRENT_COLOR = (0xFF, 0xFF, 0xFF)
 
 ARTWORK_SCRIPT = r'''
 tell application "Music"
@@ -231,9 +239,13 @@ def load_current_artwork_rgb565():
             (ARTWORK_SIZE, ARTWORK_SIZE),
             method=Image.Resampling.LANCZOS,
         )
-        rgb = image.tobytes()
+        return image_to_rgb565(image)
 
-    rgb565 = bytearray(ARTWORK_SIZE * ARTWORK_SIZE * 2)
+
+def image_to_rgb565(image):
+    rgb = image.convert("RGB").tobytes()
+
+    rgb565 = bytearray(len(rgb) // 3 * 2)
     output_index = 0
     for index in range(0, len(rgb), 3):
         red, green, blue = rgb[index:index + 3]
@@ -245,6 +257,138 @@ def load_current_artwork_rgb565():
     return bytes(rgb565)
 
 
+def wrap_text(draw, text, font, max_width, max_lines):
+    if not text:
+        return []
+
+    lines = []
+    remaining = text.strip()
+
+    while remaining and len(lines) < max_lines:
+        best_end = 0
+        last_space = 0
+
+        for end in range(1, len(remaining) + 1):
+            candidate = remaining[:end]
+            if remaining[end - 1].isspace():
+                last_space = end
+
+            width = draw.textlength(candidate, font=font)
+            if width <= max_width:
+                best_end = end
+                continue
+            break
+
+        if best_end == 0:
+            best_end = 1
+
+        if best_end < len(remaining) and last_space > 0:
+            best_end = last_space
+
+        lines.append(remaining[:best_end].strip())
+        remaining = remaining[best_end:].strip()
+
+    return lines
+
+
+def fit_single_line(draw, text, font, max_width):
+    text = text or "-"
+    if draw.textlength(text, font=font) <= max_width:
+        return text
+
+    ellipsis = "…"
+    candidate = text
+    while candidate:
+        candidate = candidate[:-1]
+        shortened = candidate.rstrip() + ellipsis
+        if draw.textlength(shortened, font=font) <= max_width:
+            return shortened
+
+    return ellipsis
+
+
+def render_metadata_a8(title, artist, album):
+    image = Image.new(
+        "L",
+        (METADATA_IMAGE_WIDTH, METADATA_IMAGE_HEIGHT),
+        0,
+    )
+    draw = ImageDraw.Draw(image)
+    title_font = ImageFont.truetype(LYRICS_FONT_PATH, 18)
+    artist_font = ImageFont.truetype(LYRICS_FONT_PATH, 14)
+    album_font = ImageFont.truetype(LYRICS_FONT_PATH, 12)
+
+    draw.text(
+        (0, 0),
+        fit_single_line(draw, title, title_font, METADATA_IMAGE_WIDTH),
+        font=title_font,
+        fill=255,
+    )
+    draw.text(
+        (0, 26),
+        fit_single_line(draw, artist, artist_font, METADATA_IMAGE_WIDTH),
+        font=artist_font,
+        fill=170,
+    )
+    draw.text(
+        (0, 47),
+        fit_single_line(draw, album, album_font, METADATA_IMAGE_WIDTH),
+        font=album_font,
+        fill=105,
+    )
+
+    return image.tobytes()
+
+
+def render_lyrics_rgb565(previous, current, following):
+    image = Image.new(
+        "RGB",
+        (LYRICS_IMAGE_WIDTH, LYRICS_IMAGE_HEIGHT),
+        LYRICS_BACKGROUND,
+    )
+    draw = ImageDraw.Draw(image)
+    dim_font = ImageFont.truetype(LYRICS_FONT_PATH, 14)
+    current_font = ImageFont.truetype(LYRICS_FONT_PATH, 18)
+
+    previous_lines = wrap_text(
+        draw,
+        previous,
+        dim_font,
+        LYRICS_IMAGE_WIDTH,
+        1,
+    )
+    current_lines = wrap_text(
+        draw,
+        current,
+        current_font,
+        LYRICS_IMAGE_WIDTH,
+        3,
+    )
+    following_lines = wrap_text(
+        draw,
+        following,
+        dim_font,
+        LYRICS_IMAGE_WIDTH,
+        1,
+    )
+
+    if previous_lines:
+        draw.text((0, 0), previous_lines[0], font=dim_font, fill=LYRICS_DIM_COLOR)
+
+    for index, line in enumerate(current_lines):
+        draw.text(
+            (0, 22 + index * 21),
+            line,
+            font=current_font,
+            fill=LYRICS_CURRENT_COLOR,
+        )
+
+    if following_lines:
+        draw.text((0, 92), following_lines[0], font=dim_font, fill=LYRICS_DIM_COLOR)
+
+    return image_to_rgb565(image)
+
+
 def wait_for_serial_token(ser, expected, timeout):
     deadline = time.monotonic() + timeout
 
@@ -252,31 +396,61 @@ def wait_for_serial_token(ser, expected, timeout):
         line = ser.readline().decode(errors="replace").strip()
         if not line:
             continue
-        if line == expected:
+        if line == expected or line.endswith(expected):
             return True
         print(f"ESP32: {line}")
 
     return False
 
 
-def send_artwork(ser, artwork):
+def send_binary_image(ser, image_type, width, height, pixels):
     header = {
-        "type": "artwork",
-        "width": ARTWORK_SIZE,
-        "height": ARTWORK_SIZE,
-        "length": len(artwork),
+        "type": image_type,
+        "width": width,
+        "height": height,
+        "length": len(pixels),
     }
     ser.write((json.dumps(header, separators=(",", ":")) + "\n").encode())
     ser.flush()
 
     if not wait_for_serial_token(ser, "READY", 3):
-        raise RuntimeError("ESP32 did not become ready for artwork")
+        raise RuntimeError(f"ESP32 did not become ready for {image_type}")
 
-    ser.write(artwork)
+    ser.write(pixels)
     ser.flush()
 
-    if not wait_for_serial_token(ser, "ACK", 5):
-        raise RuntimeError("ESP32 did not acknowledge artwork")
+    if not wait_for_serial_token(ser, "ACK", 10):
+        raise RuntimeError(f"ESP32 did not acknowledge {image_type}")
+
+
+def send_artwork(ser, artwork):
+    send_binary_image(
+        ser,
+        "artwork",
+        ARTWORK_SIZE,
+        ARTWORK_SIZE,
+        artwork,
+    )
+
+
+def send_lyrics_image(ser, lyrics_image):
+    send_binary_image(
+        ser,
+        "lyrics_image",
+        LYRICS_IMAGE_WIDTH,
+        LYRICS_IMAGE_HEIGHT,
+        lyrics_image,
+    )
+
+
+def send_metadata_image(ser, metadata_image):
+    send_binary_image(
+        ser,
+        "metadata_image",
+        METADATA_IMAGE_WIDTH,
+        METADATA_IMAGE_HEIGHT,
+        metadata_image,
+    )
 
 
 def wait_for_ack(ser, timeout=2):
@@ -288,6 +462,7 @@ def stream_to_esp32(port):
 
     active_track = None
     active_lyrics = []
+    active_lyric_window = None
 
     with serial.Serial(port, 115200, timeout=0.2) as ser:
         time.sleep(1)
@@ -308,6 +483,7 @@ def stream_to_esp32(port):
 
                 if track_key != active_track:
                     active_track = track_key
+                    active_lyric_window = None
 
                     try:
                         artwork = load_current_artwork_rgb565()
@@ -315,6 +491,17 @@ def stream_to_esp32(port):
                         print(f"Sent {len(artwork)} artwork bytes")
                     except (OSError, RuntimeError) as error:
                         print(f"Artwork unavailable: {error}")
+
+                    try:
+                        metadata_image = render_metadata_a8(
+                            now_playing_data["title"],
+                            now_playing_data["artist"],
+                            now_playing_data["album"],
+                        )
+                        send_metadata_image(ser, metadata_image)
+                        print(f"Sent {len(metadata_image)} metadata image bytes")
+                    except (OSError, RuntimeError) as error:
+                        print(f"Metadata image unavailable: {error}")
 
                     print(f"Looking up lyrics: {track_key[0]} - {track_key[1]}")
                     try:
@@ -332,6 +519,16 @@ def stream_to_esp32(port):
                 active_track = None
                 active_lyrics = []
                 previous, current, following = "", "Not playing", ""
+
+            lyric_window_key = (previous, current, following)
+            if lyric_window_key != active_lyric_window:
+                try:
+                    lyrics_image = render_lyrics_rgb565(*lyric_window_key)
+                    send_lyrics_image(ser, lyrics_image)
+                    active_lyric_window = lyric_window_key
+                    print(f"Sent {len(lyrics_image)} lyric image bytes")
+                except (OSError, RuntimeError) as error:
+                    print(f"Lyric image unavailable: {error}")
 
             message = {
                 "type": "now_playing",
@@ -368,7 +565,13 @@ if __name__ == "__main__":
     )
     args = parser.parse_args()
 
-    try:
-        stream_to_esp32(args.port)
-    except KeyboardInterrupt:
-        print("\nStopped")
+    while True:
+        try:
+            stream_to_esp32(args.port)
+        except KeyboardInterrupt:
+            print("\nStopped")
+            break
+        except serial.SerialException as error:
+            print(f"Serial connection lost: {error}")
+            print("Retrying in 2 seconds. Press Ctrl+C to stop.")
+            time.sleep(2)
