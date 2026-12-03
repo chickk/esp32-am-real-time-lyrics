@@ -81,6 +81,20 @@ end tell
 '''
 
 
+def parse_music_number(value, fallback=0.0):
+    if value is None:
+        return fallback
+
+    text = str(value).strip()
+    if not text or text == "missing value":
+        return fallback
+
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return fallback
+
+
 def get_now_playing():
     result = subprocess.run(
         ["osascript", "-e", SCRIPT],
@@ -111,8 +125,8 @@ def get_now_playing():
         "title": parts[0],
         "artist": parts[1],
         "album": parts[2],
-        "duration": float(parts[3]),
-        "position": float(parts[4]),
+        "duration": parse_music_number(parts[3]),
+        "position": parse_music_number(parts[4]),
         "state": parts[5],
         "playing": parts[5] == "playing"
     }
