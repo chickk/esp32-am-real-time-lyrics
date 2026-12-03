@@ -1,6 +1,6 @@
 # ESP32 Apple Music Real-Time Lyrics
 
-An ESP32-S3 and ILI9488 TFT display that shows real-time Apple Music metadata, album artwork, playback progress, and synchronized lyrics received from a macOS computer over USB.
+An ESP32-S3 and ILI9488 TFT display that shows real-time Apple Music metadata, album artwork, playback progress, and synchronized multilingual lyrics received from a macOS computer over USB.
 
 ![ESP32 Apple Music lyrics display](docs/IMG_1123.jpg)
 
@@ -13,9 +13,12 @@ An ESP32-S3 and ILI9488 TFT display that shows real-time Apple Music metadata, a
 - Shows the current position, track duration, and playback progress
 - Displays the previous, current, and next synchronized lyric lines
 - Wraps long lyric lines automatically
+- Supports multilingual metadata and lyrics, including CJK and Korean text
 - Updates metadata, artwork, and lyrics when the track changes
 - Displays the current play or pause state
-- Transfers UTF-8 JSON and RGB565 image data over USB
+- Automatically reconnects when the USB serial connection is interrupted
+- Uses external PSRAM for image buffers during track and lyric changes
+- Transfers UTF-8 JSON, RGB565 images, and A8 masks over USB
 
 ## Architecture
 
@@ -25,16 +28,18 @@ Apple Music
     ▼
 Mac Python helper ── LRCLIB
     │ USB Serial/JTAG
-    │ JSON + RGB565 artwork
+    │ JSON + rendered images
     ▼
 ESP32-S3 ── LVGL ── ILI9488 TFT
 ```
 
-The Mac helper reads the Apple Music playback state once per second. When the track changes, it retrieves the album artwork, looks up synchronized lyrics on LRCLIB, and sends the data to the ESP32. An ESP32 USB task receives the data and passes updates to LVGL through FreeRTOS queues.
+The Mac helper reads the Apple Music playback state once per second. When the track changes, it retrieves the album artwork and looks up synchronized lyrics on LRCLIB. Pillow renders metadata and lyric text with a macOS Unicode font before the images are sent to the ESP32, avoiding the need to store a large multilingual font in flash. An ESP32 USB task receives the data and passes updates to LVGL through FreeRTOS queues.
+
+Artwork, metadata, and lyric buffers are allocated in the ESP32-S3's external PSRAM. This allows the device to keep the currently displayed image while receiving its replacement.
 
 ## Hardware
 
-- ESP32-S3
+- ESP32-S3 with 8 MB octal PSRAM
 - 480 × 320 ILI9488 SPI TFT display
 - USB cable with data support
 - Mac running Apple Music
@@ -58,6 +63,7 @@ If your wiring is different, update the GPIO constants in `main/Display.cpp`.
 - ESP-IDF 6.1.1 (currently tested version)
 - Python 3
 - ESP-IDF Component Manager
+- Pillow and pyserial, installed through `apple-music-helper/requirements.txt`
 
 ESP-IDF installs LVGL and cJSON from the dependencies declared in `main/idf_component.yml`.
 
@@ -154,6 +160,16 @@ Album artwork uses the following handshake:
 3. The Mac sends a 112 × 112 little-endian RGB565 binary image.
 4. The ESP32 replies with `ACK`.
 
+Metadata and lyrics use the same `READY`/`ACK` handshake:
+
+| Image type | Format | Dimensions | Payload size |
+| --- | --- | ---: | ---: |
+| `artwork` | RGB565 little-endian | 112 × 112 | 25,088 bytes |
+| `metadata_image` | A8 grayscale mask | 350 × 66 | 23,100 bytes |
+| `lyrics_image` | RGB565 little-endian | 432 × 112 | 96,768 bytes |
+
+The metadata image contains the title, artist, and album. The lyric image contains the previous, current, and next lyric lines. Large image buffers are stored in PSRAM so repeated lyric changes do not exhaust internal RAM.
+
 ## Project Structure
 
 ```text
@@ -161,6 +177,7 @@ Album artwork uses the following handshake:
 ├── apple-music-helper/
 │   ├── main.py             # Apple Music, LRCLIB, and USB transport
 │   ├── requirements.txt
+│   ├── test_main.py        # Helper unit tests
 │   └── test_serial.py      # USB JSON transport test
 ├── main/
 │   ├── main.cpp            # LVGL UI, USB protocol, and FreeRTOS tasks
@@ -173,7 +190,7 @@ Album artwork uses the following handshake:
 
 ## Known Limitations
 
-- The current font mainly supports Latin characters. Korean and some other scripts may not render correctly.
+- Multilingual rendering currently depends on a compatible Unicode font installed at the expected macOS system path.
 - Synchronized lyrics are available only when LRCLIB has a matching track.
 - The Mac helper supports the macOS Music app only.
 - The previous, play/pause, and next controls are currently visual elements. Touch or physical button input has not been implemented yet.
@@ -183,5 +200,4 @@ Album artwork uses the following handshake:
 
 - Send previous, play/pause, and next commands from the ESP32 to Apple Music over USB
 - Add touch or physical button input
-- Add CJK and Korean font support
 - Accept a command-line serial port in the USB test utility
