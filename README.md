@@ -306,8 +306,3 @@ The helper recognizes these messages while waiting for normal `READY` and
 - Touch calibration constants are specific to the tested 480 × 320 panel and
   may need adjustment for another XPT2046 display.
 - Only one program can use the ESP32 serial device at a time.
-
-## Roadmap
-
-- Accept a command-line serial port in the USB test utility
-- Add an interactive touch calibration screen
