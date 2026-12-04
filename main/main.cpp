@@ -1,4 +1,5 @@
 #include "Display.hpp"
+#include "Touch.hpp"
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -36,6 +37,7 @@ constexpr int SCREEN_HEIGHT = 320;
 constexpr int LVGL_BUFFER_ROWS = 20;
 
 Display* lvgl_display_driver = nullptr;
+Touch* lvgl_touch_driver = nullptr;
 uint16_t lvgl_draw_buffer[SCREEN_WIDTH * LVGL_BUFFER_ROWS];
 
 struct NowPlayingUpdate {
@@ -48,6 +50,8 @@ struct NowPlayingUpdate {
     float position;
     float duration;
     bool playing;
+    bool stress_test;
+    uint32_t stress_cycle;
 };
 
 enum class BinaryImageType : uint8_t {
@@ -93,6 +97,7 @@ lv_image_dsc_t lyrics_image_descriptor = {};
 uint8_t* current_artwork_pixels = nullptr;
 uint8_t* current_metadata_image_pixels = nullptr;
 uint8_t* current_lyrics_image_pixels = nullptr;
+bool usb_data_ready = false;
 
 void lvgl_flush(
     lv_display_t* display,
@@ -127,6 +132,91 @@ lv_obj_t* make_label(
     lv_obj_set_pos(label, x, y);
     lv_obj_set_style_text_color(label, lv_color_hex(color), 0);
     return label;
+}
+
+void control_button_event(lv_event_t* event)
+{
+    const char* action = static_cast<const char*>(
+        lv_event_get_user_data(event)
+    );
+    ESP_LOGI("TOUCH", "Control pressed: %s", action);
+
+    if (!usb_data_ready) {
+        ESP_LOGW("TOUCH", "USB data driver is not ready");
+        return;
+    }
+
+    char message[40];
+    const int length = std::snprintf(
+        message,
+        sizeof(message),
+        "CONTROL:%s\n",
+        action
+    );
+    if (length <= 0 || static_cast<size_t>(length) >= sizeof(message)) {
+        ESP_LOGE("TOUCH", "Control message is too long");
+        return;
+    }
+
+    const int written = usb_serial_jtag_write_bytes(
+        message,
+        length,
+        pdMS_TO_TICKS(100)
+    );
+    if (written != length) {
+        ESP_LOGW("TOUCH", "Could not send complete control message");
+    }
+}
+
+lv_obj_t* make_control_button(
+    lv_obj_t* parent,
+    int x,
+    int y,
+    int width,
+    int height,
+    const char* action
+)
+{
+    lv_obj_t* button = lv_button_create(parent);
+    lv_obj_set_pos(button, x, y);
+    lv_obj_set_size(button, width, height);
+    lv_obj_set_style_bg_opa(button, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(button, 0, 0);
+    lv_obj_set_style_shadow_width(button, 0, 0);
+    lv_obj_set_style_bg_color(
+        button,
+        lv_color_hex(0xFFFFFF),
+        LV_STATE_PRESSED
+    );
+    lv_obj_set_style_bg_opa(button, LV_OPA_20, LV_STATE_PRESSED);
+    lv_obj_set_scrollable(button, false);
+    lv_obj_add_event_cb(
+        button,
+        control_button_event,
+        LV_EVENT_CLICKED,
+        const_cast<char*>(action)
+    );
+    return button;
+}
+
+void lvgl_touch_read(lv_indev_t*, lv_indev_data_t* data)
+{
+    static int16_t last_x = 0;
+    static int16_t last_y = 0;
+
+    int16_t x = 0;
+    int16_t y = 0;
+    if (lvgl_touch_driver->readScreen(x, y)) {
+        last_x = x;
+        last_y = y;
+        data->point.x = x;
+        data->point.y = y;
+        data->state = LV_INDEV_STATE_PRESSED;
+    } else {
+        data->point.x = last_x;
+        data->point.y = last_y;
+        data->state = LV_INDEV_STATE_RELEASED;
+    }
 }
 
 void create_static_now_playing_screen()
@@ -217,6 +307,10 @@ void create_static_now_playing_screen()
     make_label(screen, "<<", 116, 284, 0xFFFFFF);
     widgets.play_state = make_label(screen, "PAUSE", 209, 284, 0xFFFFFF);
     make_label(screen, ">>", 351, 284, 0xFFFFFF);
+
+    make_control_button(screen, 80, 270, 105, 50, "previous");
+    make_control_button(screen, 185, 270, 120, 50, "play_pause");
+    make_control_button(screen, 305, 270, 105, 50, "next");
 }
 
 void format_time(float seconds, char* output, size_t output_size)
@@ -324,10 +418,11 @@ void update_lyrics_image(const BinaryImageUpdate& update)
     lv_obj_set_hidden(widgets.next_lyric, true);
 }
 
-void init_lvgl(Display& display)
+void init_lvgl(Display& display, Touch& touch)
 {
     lv_init();
     lvgl_display_driver = &display;
+    lvgl_touch_driver = &touch;
 
     lv_display_t* lv_display = lv_display_create(SCREEN_WIDTH, SCREEN_HEIGHT);
     lv_display_set_color_format(lv_display, LV_COLOR_FORMAT_RGB565);
@@ -341,6 +436,10 @@ void init_lvgl(Display& display)
     );
 
     create_static_now_playing_screen();
+
+    lv_indev_t* touch_indev = lv_indev_create();
+    lv_indev_set_type(touch_indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(touch_indev, lvgl_touch_read);
 }
 
 } // namespace
@@ -571,6 +670,7 @@ static void usb_data_init()
     ESP_ERROR_CHECK(
         usb_serial_jtag_driver_install(&config)
     );
+    usb_data_ready = true;
 }
 
 static void copy_json_string(
@@ -671,11 +771,21 @@ static bool parse_now_playing_message(
         update.position = 0;
         update.duration = 0;
         update.playing = false;
+        update.stress_test = false;
+        update.stress_cycle = 0;
         cJSON_Delete(root);
         return true;
     }
 
-    if (std::strcmp(type->valuestring, "now_playing") != 0) {
+    const bool is_now_playing = std::strcmp(
+        type->valuestring,
+        "now_playing"
+    ) == 0;
+    const bool is_stress_test = std::strcmp(
+        type->valuestring,
+        "stress_test"
+    ) == 0;
+    if (!is_now_playing && !is_stress_test) {
         cJSON_Delete(root);
         return false;
     }
@@ -715,6 +825,11 @@ static bool parse_now_playing_message(
         ? static_cast<float>(duration->valuedouble)
         : 0.0f;
     update.playing = cJSON_IsTrue(playing);
+    const cJSON* cycle = cJSON_GetObjectItemCaseSensitive(root, "cycle");
+    update.stress_test = is_stress_test;
+    update.stress_cycle = cJSON_IsNumber(cycle)
+        ? static_cast<uint32_t>(cycle->valuedouble)
+        : 0;
 
     cJSON_Delete(root);
     return true;
@@ -829,7 +944,28 @@ static void usb_receive_task(void* arg)
 
                 if (parsed) {
                     xQueueOverwrite(now_playing_queue, &update);
-                    ESP_LOGI("USB_DATA", "Now playing: %s", update.title);
+                    if (update.stress_test) {
+                        ESP_LOGI(
+                            "STRESS",
+                            "cycle=%u internal_free=%u internal_min=%u "
+                            "psram_free=%u psram_min=%u",
+                            static_cast<unsigned>(update.stress_cycle),
+                            static_cast<unsigned>(heap_caps_get_free_size(
+                                MALLOC_CAP_INTERNAL
+                            )),
+                            static_cast<unsigned>(heap_caps_get_minimum_free_size(
+                                MALLOC_CAP_INTERNAL
+                            )),
+                            static_cast<unsigned>(heap_caps_get_free_size(
+                                MALLOC_CAP_SPIRAM
+                            )),
+                            static_cast<unsigned>(heap_caps_get_minimum_free_size(
+                                MALLOC_CAP_SPIRAM
+                            ))
+                        );
+                    } else {
+                        ESP_LOGI("USB_DATA", "Now playing: %s", update.title);
+                    }
                 } else {
                     ESP_LOGW(
                         "USB_DATA",
@@ -874,9 +1010,11 @@ extern "C" void app_main()
     );
 
     Display display;
+    Touch touch;
 
     display.init();
-    init_lvgl(display);
+    touch.init();
+    init_lvgl(display, touch);
 
     usb_data_init();
     now_playing_queue = xQueueCreate(1, sizeof(NowPlayingUpdate));

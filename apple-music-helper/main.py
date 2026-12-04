@@ -6,10 +6,12 @@
 
 import argparse
 import bisect
+import difflib
 import json
 import re
 import subprocess
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -23,6 +25,12 @@ app = FastAPI()
 LRCLIB_BASE_URL = "https://lrclib.net"
 LRCLIB_CLIENT = "esp32-am-real-time-lyrics/0.1"
 LRC_TIMESTAMP = re.compile(r"\[(\d{1,3}):(\d{2}(?:\.\d{1,3})?)\]")
+CONTROL_MESSAGE = re.compile(r"(?:^|\s)CONTROL:(previous|play_pause|next)(?:$|\s)")
+MUSIC_CONTROL_SCRIPTS = {
+    "previous": 'tell application "Music" to previous track',
+    "play_pause": 'tell application "Music" to playpause',
+    "next": 'tell application "Music" to next track',
+}
 ARTWORK_SIZE = 112
 LYRICS_IMAGE_WIDTH = 432
 LYRICS_IMAGE_HEIGHT = 112
@@ -172,6 +180,76 @@ def lrclib_request(path, params):
         return json.load(response)
 
 
+def normalize_match_text(value):
+    normalized = unicodedata.normalize("NFKC", value or "").casefold()
+    words = "".join(
+        character if character.isalnum() else " "
+        for character in normalized
+    )
+    return " ".join(words.split())
+
+
+def base_track_title(value):
+    without_qualifiers = re.sub(
+        r"\s*[\(\[\{].*?[\)\]\}]\s*",
+        " ",
+        value or "",
+    )
+    return normalize_match_text(without_qualifiers)
+
+
+def text_similarity(left, right):
+    normalized_left = normalize_match_text(left)
+    normalized_right = normalize_match_text(right)
+    if not normalized_left or not normalized_right:
+        return 0.0
+    return difflib.SequenceMatcher(
+        None,
+        normalized_left,
+        normalized_right,
+    ).ratio()
+
+
+def is_safe_lyrics_candidate(track, candidate):
+    candidate_title = candidate.get("trackName") or candidate.get("name", "")
+    if base_track_title(track["title"]) != base_track_title(candidate_title):
+        return False
+
+    duration_difference = abs(
+        float(candidate.get("duration", 0.0)) - track.get("duration", 0.0)
+    )
+    if duration_difference > 10.0:
+        return False
+
+    artist_matches = text_similarity(
+        track.get("artist", ""),
+        candidate.get("artistName", ""),
+    ) >= 0.7
+    album_matches = text_similarity(
+        track.get("album", ""),
+        candidate.get("albumName", ""),
+    ) >= 0.7
+    return artist_matches or album_matches
+
+
+def select_lyrics_candidate(track, results):
+    candidates = [
+        result
+        for result in results
+        if result.get("syncedLyrics")
+        and is_safe_lyrics_candidate(track, result)
+    ]
+    if not candidates:
+        return None
+
+    return min(
+        candidates,
+        key=lambda result: abs(
+            float(result.get("duration", 0.0)) - track["duration"]
+        ),
+    )
+
+
 def fetch_synced_lyrics(track):
     exact_params = {
         "track_name": track["title"],
@@ -188,31 +266,46 @@ def fetch_synced_lyrics(track):
     except urllib.error.HTTPError as error:
         if error.code != 404:
             raise
+        error.close()
 
-    results = lrclib_request(
-        "/api/search",
+    searches = [
         {
             "track_name": track["title"],
             "artist_name": track["artist"],
         },
-    )
-    candidates = [result for result in results if result.get("syncedLyrics")]
-    if not candidates:
-        return []
+        {"track_name": track["title"]},
+    ]
+    for params in searches:
+        results = lrclib_request("/api/search", params)
+        best = select_lyrics_candidate(track, results)
+        if best is not None:
+            return parse_lrc(best["syncedLyrics"])
 
-    best = min(
-        candidates,
-        key=lambda result: abs(float(result.get("duration", 0)) - track["duration"]),
-    )
-    return parse_lrc(best["syncedLyrics"])
+    return []
 
 
-def lyric_window(lines, position):
+def estimate_playback_position(track, observed_at, now=None):
+    position = track.get("position", 0.0)
+    if not track.get("playing", False):
+        return position
+
+    if now is None:
+        now = time.monotonic()
+
+    estimated = position + max(0.0, now - observed_at)
+    duration = track.get("duration", 0.0)
+    if duration > 0:
+        estimated = min(estimated, duration)
+    return estimated
+
+
+def lyric_window(lines, position, offset=0.0):
     if not lines:
         return "", "No synced lyrics", ""
 
+    adjusted_position = position + offset
     timestamps = [line[0] for line in lines]
-    index = bisect.bisect_right(timestamps, position) - 1
+    index = bisect.bisect_right(timestamps, adjusted_position) - 1
 
     if index < 0:
         return "", "", lines[0][1]
@@ -389,6 +482,26 @@ def render_lyrics_rgb565(previous, current, following):
     return image_to_rgb565(image)
 
 
+def handle_control_message(line):
+    match = CONTROL_MESSAGE.search(line)
+    if match is None:
+        return False
+
+    action = match.group(1)
+    result = subprocess.run(
+        ["osascript", "-e", MUSIC_CONTROL_SCRIPTS[action]],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == 0:
+        print(f"Music control: {action}")
+    else:
+        error = result.stderr.strip() or "unknown AppleScript error"
+        print(f"Music control failed ({action}): {error}")
+    return True
+
+
 def wait_for_serial_token(ser, expected, timeout):
     deadline = time.monotonic() + timeout
 
@@ -396,9 +509,11 @@ def wait_for_serial_token(ser, expected, timeout):
         line = ser.readline().decode(errors="replace").strip()
         if not line:
             continue
+        control_handled = handle_control_message(line)
         if line == expected or line.endswith(expected):
             return True
-        print(f"ESP32: {line}")
+        if not control_handled:
+            print(f"ESP32: {line}")
 
     return False
 
@@ -457,8 +572,12 @@ def wait_for_ack(ser, timeout=2):
     return wait_for_serial_token(ser, "ACK", timeout)
 
 
-def stream_to_esp32(port):
+def stream_to_esp32(port, lyrics_offset=0.0, poll_interval=0.25):
     print(f"Opening {port}")
+    print(
+        f"Lyrics offset: {lyrics_offset:+.2f}s; "
+        f"poll interval: {poll_interval:.2f}s"
+    )
 
     active_track = None
     active_lyrics = []
@@ -472,6 +591,7 @@ def stream_to_esp32(port):
         while True:
             started_at = time.monotonic()
             now_playing_data = get_now_playing()
+            position_observed_at = time.monotonic()
 
             if "title" in now_playing_data:
                 track_key = (
@@ -511,9 +631,14 @@ def stream_to_esp32(port):
                         print(f"Lyrics unavailable: {error}")
                         active_lyrics = []
 
+                lyric_position = estimate_playback_position(
+                    now_playing_data,
+                    position_observed_at,
+                )
                 previous, current, following = lyric_window(
                     active_lyrics,
-                    now_playing_data["position"],
+                    lyric_position,
+                    offset=lyrics_offset,
                 )
             else:
                 active_track = None
@@ -551,7 +676,7 @@ def stream_to_esp32(port):
                 print("Warning: ESP32 did not return ACK")
 
             elapsed = time.monotonic() - started_at
-            time.sleep(max(0, 1 - elapsed))
+            time.sleep(max(0, poll_interval - elapsed))
 
 
 if __name__ == "__main__":
@@ -563,11 +688,32 @@ if __name__ == "__main__":
         default="/dev/cu.usbmodem1301",
         help="ESP32 serial device",
     )
+    parser.add_argument(
+        "--lyrics-offset",
+        type=float,
+        default=0.7,
+        help=(
+            "lyrics timing adjustment in seconds; positive values display "
+            "lyrics earlier (default: 0.0)"
+        ),
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=0.25,
+        help="Apple Music polling interval in seconds (default: 0.25)",
+    )
     args = parser.parse_args()
+    if args.poll_interval <= 0:
+        parser.error("--poll-interval must be greater than zero")
 
     while True:
         try:
-            stream_to_esp32(args.port)
+            stream_to_esp32(
+                args.port,
+                lyrics_offset=args.lyrics_offset,
+                poll_interval=args.poll_interval,
+            )
         except KeyboardInterrupt:
             print("\nStopped")
             break
