@@ -2,6 +2,7 @@ idf_component_register(
     SRCS
         "main.cpp"
         "Display.cpp"
+        "Touch.cpp"
 
     INCLUDE_DIRS
         "."

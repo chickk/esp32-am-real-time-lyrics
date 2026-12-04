@@ -15,6 +15,7 @@
 
 # Log files
 *.log
+stress-test-report.json
 
 # Build artifacts and directories
 **/build/
